@@ -1,0 +1,3 @@
+streamlit>=1.45,<2
+pywin32>=308; sys_platform == "win32"
+defusedxml>=0.7.1,<1
