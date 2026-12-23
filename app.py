@@ -59,7 +59,7 @@ def sidebar():
     with st.sidebar:
         st.subheader("Workbook")
         upload = st.file_uploader(
-            "Upload Excel workbook", type=["xlsx"], key=f"upload_{state.generation}"
+            "Upload Excel workbook or CSV", type=["xlsx", "csv"], key=f"upload_{state.generation}"
         )
         if upload is not None:
             st.text(upload.name)
@@ -67,6 +67,14 @@ def sidebar():
         st.button(
             "Reset Workbook", on_click=reset_workbook, disabled=upload is None, use_container_width=True
         )
+        if upload is None or upload.name.lower().endswith(".csv"):
+            st.caption(
+                "CSV files are read as text. Excel diagnostics run when you select an .xlsx workbook."
+            )
+            if upload is not None:
+                return upload, True
+            if "checks" not in state and not st.button("Check Excel environment"):
+                return upload, True
         if "checks" not in state:
             state.checks = engine.diagnostics()
         ready = all(ok for ok, _ in state.checks.values())
@@ -334,7 +342,54 @@ def playground(report: dict, data: memoryview, prefix: str) -> None:
         st.info("No unique matching measures and label paths in these previews.")
 
 
+def csv_overview(report: dict) -> None:
+    labels = {",": "Comma", ";": "Semicolon", "\t": "Tab", "|": "Pipe"}
+    for col, (label, value) in zip(
+        st.columns(4),
+        [
+            ("Data records", f"{report['records']:,}"),
+            ("Columns", report["columns"]),
+            ("Delimiter", labels[report["delimiter"]]),
+            ("Encoding", report["encoding"].upper()),
+        ],
+    ):
+        col.metric(label, value)
+    for warning in report["warnings"]:
+        st.warning(warning)
+    overview_tab, details = st.tabs(["Overview", "Technical Details"])
+    with overview_tab:
+        st.subheader("CSV preview")
+        st.caption(
+            "Blank lines are skipped. Set the delimiter, encoding and header row in CSV settings."
+        )
+        rows = report["preview"]
+        headers = report["header"] or []
+        width = max([len(headers), *(len(row) for row in rows)])
+        columns = {}
+        for i in range(width):
+            title = headers[i] if i < len(headers) and headers[i] else f"Column {i + 1}"
+            unique = title
+            while unique in columns:
+                unique += f" ({i + 1})"
+            columns[unique] = [row[i] if i < len(row) else "" for row in rows]
+        st.dataframe(columns, hide_index=True, use_container_width=True)
+        st.caption(
+            "Preview limited to 50 records, 40 columns and 256 characters per cell. Values are shown as text."
+        )
+        st.info(
+            "CSV files contain flat data. Upload the original .xlsx workbook to use PivotTables and slicers."
+        )
+    with details:
+        with st.expander("Workbook context for AI"):
+            st.json(engine.context_json(report), expanded=False)
+
+
 def main() -> None:
+    if not all(hasattr(engine, name) for name in ("diagnostics", "inspect_csv", "experiment")):
+        st.error(
+            "Incomplete or outdated engine.py. Save the complete matching file beside app.py and restart Streamlit."
+        )
+        return
     upload, ready = sidebar()
     st.title("Excelist")
     st.write("Explore your workbook. Discover meaningful insights.")
@@ -342,7 +397,7 @@ def main() -> None:
         if "upload_id" in state:
             clear_results()
         st.info(
-            "Upload an .xlsx workbook in the sidebar to explore its worksheets, PivotTables and filters."
+            "Upload an .xlsx workbook to explore PivotTables and filters, or a .csv file to preview its records."
         )
         return
     if not ready:
@@ -353,14 +408,37 @@ def main() -> None:
 
 
 def render_workbook(filename: str, data: memoryview) -> None:
-    identity = (filename, hashlib.sha256(data).hexdigest())
+    is_csv = filename.lower().endswith(".csv")
+    digest = hashlib.sha256(data).hexdigest()
+    options = {}
+    if is_csv:
+        with st.sidebar.expander("CSV settings"):
+            key = f"csv-{state.generation}-{digest}"
+            separators = {"Automatic": None, "Comma": ",", "Semicolon": ";", "Tab": "\t", "Pipe": "|"}
+            encodings = {
+                "Automatic": None,
+                "UTF-8": "utf-8-sig",
+                "Windows-1252": "cp1252",
+                "UTF-16 with BOM": "utf-16",
+            }
+            options["delimiter"] = separators[
+                st.selectbox("Delimiter", list(separators), key=key + "sep")
+            ]
+            options["encoding"] = encodings[st.selectbox("Encoding", list(encodings), key=key + "enc")]
+            options["header"] = st.checkbox("First row contains column names", True, key=key + "header")
+    identity = (filename, digest, tuple(options.items()))
     if identity != state.get("upload_id"):
         clear_results()
         state.views = {}
         state.filter_resets = {}
-        bar = st.progress(0, text="Checking workbook and starting Excel…")
+        bar = st.progress(
+            0, text="Reading CSV records…" if is_csv else "Checking workbook and starting Excel…"
+        )
         try:
-            state.report = engine.inspect(data, filename, lambda f, msg: bar.progress(f, text=msg))
+            inspect_file = engine.inspect_csv if is_csv else engine.inspect
+            state.report = inspect_file(
+                data, filename, lambda f, msg: bar.progress(f, text=msg), **options
+            )
         except Exception as exc:
             state.inspection_error = f"{type(exc).__name__}: {exc}"
             logging.getLogger("excelist").warning("Inspection failed (%s)", type(exc).__name__)
@@ -369,7 +447,9 @@ def render_workbook(filename: str, data: memoryview) -> None:
         state.upload_id = identity
     if "inspection_error" in state:
         st.error(
-            "Inspection failed. Use a valid, unencrypted .xlsx file with automatic refresh disabled."
+            "CSV inspection failed. Check CSV settings or export the file as CSV UTF-8."
+            if is_csv
+            else "Inspection failed. Use a valid, unencrypted .xlsx file with automatic refresh disabled."
         )
         with st.expander("Technical error details"):
             st.code(state.inspection_error)
@@ -378,6 +458,9 @@ def render_workbook(filename: str, data: memoryview) -> None:
             st.rerun()
         return
     report = state.report
+    if is_csv:
+        csv_overview(report)
+        return
     prefix = str(state.revision) + "/"
     for col, (label, value) in zip(
         st.columns(4),

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import logging
 import math
@@ -14,6 +16,7 @@ from contextlib import contextmanager
 from datetime import date
 from datetime import time as clock_time
 from decimal import Decimal
+from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Iterator
@@ -641,6 +644,122 @@ def sheet_info(sheet: Any, warnings: list) -> dict:
     }
 
 
+# CSV files are flat text. Stream rows without invoking Excel or evaluating formulas.
+class UploadReader(io.RawIOBase):
+    def __init__(self, data: memoryview):
+        self.data = data
+        self.position = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: bytearray) -> int:
+        part = self.data[self.position : self.position + len(buffer)]
+        buffer[: len(part)] = part
+        self.position += len(part)
+        return len(part)
+
+
+def inspect_csv(
+    data: memoryview,
+    filename: str,
+    progress=lambda fraction, message: None,
+    *,
+    delimiter: str | None = None,
+    header: bool = True,
+    encoding: str | None = None,
+) -> dict:
+    prefix = bytes(data[:4])
+    if prefix.startswith((b"PK\x03\x04", b"\xd0\xcf\x11\xe0")):
+        raise ValueError("This looks like a workbook. Save it as .xlsx or export a CSV from Excel.")
+    if encoding is None:
+        encoding = "utf-16" if prefix.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+        try:
+            return inspect_csv(
+                data, filename, progress, delimiter=delimiter, header=header, encoding=encoding
+            )
+        except UnicodeDecodeError:
+            if encoding == "utf-16" or prefix.startswith(b"\xef\xbb\xbf"):
+                raise
+            return inspect_csv(
+                data, filename, progress, delimiter=delimiter, header=header, encoding="cp1252"
+            )
+
+    raw = UploadReader(data)
+    preview = []
+    headings = None
+    clipped = False
+    width = count = uneven = 0
+    warnings = []
+    with io.TextIOWrapper(io.BufferedReader(raw), encoding=encoding, newline="") as stream:
+        first = stream.readline(1_048_576)
+        if len(first) == 1_048_576 and not first.endswith(("\r", "\n")):
+            raise ValueError("First CSV line exceeds the supported one-million-character limit.")
+        if "\x00" in first:
+            raise ValueError("Unexpected binary data. Check the encoding or export as CSV UTF-8.")
+        if len(first.rstrip("\r\n")) == 5 and first[:4].lower() == "sep=" and first[4] in ",;\t|":
+            delimiter = delimiter or first[4]
+        else:
+            stream = chain([first], stream)
+        if not delimiter:
+            sample = []
+            for line in stream:
+                sample.append(line)
+                if len(sample) >= 20 or sum(map(len, sample)) >= 65536:
+                    break
+            try:
+                delimiter = csv.Sniffer().sniff("".join(sample)[:65536], delimiters=",;\t|").delimiter
+            except csv.Error:
+                line = next((line for line in sample if line.strip()), "")
+                delimiter = max(",;\t|", key=lambda d: len(next(csv.reader([line], delimiter=d), [])))
+            stream = chain(sample, stream)
+        reader = csv.reader(stream, delimiter=delimiter, strict=True)
+        try:
+            for row in reader:
+                if not row:
+                    continue
+                if count < 50:
+                    clipped |= len(row) > 40 or any(len(v) > 256 for v in row[:40])
+                if not width:
+                    width = len(row)
+                    if header:
+                        headings = [short(v) for v in row[:40]]
+                        continue
+                count += 1
+                uneven += len(row) != width
+                if count <= 50:
+                    preview.append([short(v) for v in row[:40]])
+                if count % 50000 == 0:
+                    progress(raw.position / len(data), f"Read {count:,} CSV records…")
+        except csv.Error as exc:
+            raise ValueError(
+                f"CSV parsing failed near line {reader.line_num}. Check delimiter and quotes. {exc}"
+            ) from exc
+    if not width:
+        raise ValueError("No CSV records found.")
+    if uneven:
+        warnings.append(f"{uneven:,} records differ from the first row's width. Check the delimiter.")
+    if width == 1:
+        warnings.append("Only one column detected. Check the delimiter if you expected more.")
+    if encoding == "cp1252":
+        warnings.append("Reading as Windows-1252. Check accented characters in the preview.")
+    return {
+        "format": "CSV",
+        "filename": filename,
+        "bytes": len(data),
+        "encoding": encoding,
+        "delimiter": delimiter,
+        "header": headings,
+        "records": count,
+        "columns": width,
+        "preview": preview,
+        "warnings": warnings,
+        "truncated": count > 50 or clipped,
+        "limits": {"rows": 50, "columns": 40, "characters_per_cell": 256},
+        "unsupported": ["Native PivotTables", "Slicers", "Report filters"],
+    }
+
+
 def inspect(data: memoryview, filename: str, progress=lambda fraction, message: None) -> dict:
     warnings = []
     with workbook(data) as book:
@@ -720,6 +839,11 @@ def context_json(report: dict) -> str:
     raw = encode(report)
     if len(raw.encode()) <= CONTEXT_BYTES:
         return raw
+    if report.get("format") == "CSV":
+        reduced = dict(report, truncated=True, preview=list(report["preview"]))
+        while reduced["preview"] and len(encode(reduced).encode()) > CONTEXT_BYTES:
+            reduced["preview"].pop()
+        return encode(reduced)
     reduced = {
         k: report[k]
         for k in (
